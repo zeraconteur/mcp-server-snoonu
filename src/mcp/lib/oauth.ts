@@ -172,6 +172,76 @@ const codes = new Map<string, PendingCode>();
 const clients = new Map<string, { redirectUris: string[]; name?: string }>();
 
 // ---------------------------------------------------------------------------
+// Client identity (fork security fix)
+// ---------------------------------------------------------------------------
+//
+// Upstream accepted ANY redirect_uri whenever the client_id was unknown
+// (`if (known && …)`), e.g. after a restart wiped the in-memory registry, or
+// simply with a made-up client_id. An attacker could then send a victim a link
+// to this server's real sign-in page with their own redirect_uri and PKCE
+// challenge: the victim signs in by SMS, the code lands on the attacker's site,
+// and the attacker exchanges it for a 30-day token on the victim's account.
+//
+// Fix: client ids are now self-describing and HMAC-signed (they survive a
+// restart as long as MCP_OAUTH_SIGNING_KEY is stable), and an unknown or
+// forged client_id is refused outright.
+
+/** Schemes a redirect_uri may never use. */
+const FORBIDDEN_SCHEMES = new Set(["javascript:", "data:", "vbscript:", "file:", "blob:"]);
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** True if `uri` is an acceptable OAuth redirect target. */
+export function isAllowedRedirectUri(uri: string): boolean {
+	let u: URL;
+	try {
+		u = new URL(uri);
+	} catch {
+		return false;
+	}
+	if (FORBIDDEN_SCHEMES.has(u.protocol)) return false;
+	if (u.hash) return false; // RFC 6749 §3.1.2: no fragment
+	if (u.protocol === "https:") return true;
+	// Plain http only for native apps on the loopback interface (RFC 8252 §7.3).
+	if (u.protocol === "http:") return LOOPBACK_HOSTS.has(u.hostname);
+	// Private-use URI schemes for native apps (RFC 8252 §7.1), e.g. cursor://
+	return /^[a-z][a-z0-9+.-]*:$/.test(u.protocol);
+}
+
+function signClient(payload: string): string {
+	return createHmac("sha256", SIGNING_KEY).update(`client:${payload}`).digest("base64url");
+}
+
+/** Mint a stateless, signed client id that encodes its redirect URIs. */
+export function mintClientId(redirectUris: string[], name?: string): string {
+	const payload = b64url(JSON.stringify({ r: redirectUris, n: name ?? "" }));
+	return `mcp_${payload}.${signClient(payload)}`;
+}
+
+/** Resolve a client id issued by this server, or null if unknown/forged. */
+export function resolveClient(
+	clientId: string,
+): { redirectUris: string[]; name?: string } | null {
+	const known = clients.get(clientId);
+	if (known) return known;
+	const m = /^mcp_([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(clientId);
+	if (!m) return null;
+	const payload = m[1]!;
+	const sig = m[2]!;
+	const a = Buffer.from(sig);
+	const b = Buffer.from(signClient(payload));
+	if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+	try {
+		const decoded = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+		if (!Array.isArray(decoded.r)) return null;
+		const client = { redirectUris: decoded.r.map(String), name: decoded.n || undefined };
+		clients.set(clientId, client);
+		return client;
+	} catch {
+		return null;
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Authentication: the user's own Snoonu login
 // ---------------------------------------------------------------------------
 
@@ -256,7 +326,8 @@ export function authorizationServerMetadata(cfg: OAuthConfig) {
 		registration_endpoint: `${cfg.issuer}/oauth/register`,
 		scopes_supported: SUPPORTED_SCOPES,
 		response_types_supported: ["code"],
-		grant_types_supported: ["authorization_code", "refresh_token"],
+		// Refresh tokens are not implemented; advertising them misled clients.
+		grant_types_supported: ["authorization_code"],
 		code_challenge_methods_supported: ["S256"],
 		token_endpoint_auth_methods_supported: ["none"],
 		// RFC 8707 — clients MUST send `resource` on authorize and token.
@@ -342,18 +413,25 @@ export async function handleOAuth(
 	if (path === "/oauth/register" && req.method === "POST") {
 		const body = await req.json().catch(() => ({}) as any);
 		const redirectUris: string[] = body.redirect_uris ?? [];
-		if (redirectUris.length === 0) {
+		if (!Array.isArray(redirectUris) || redirectUris.length === 0) {
 			return oauthError("invalid_client_metadata", "redirect_uris is required");
 		}
-		const clientId = `mcp_${randomBytes(16).toString("hex")}`;
-		clients.set(clientId, { redirectUris, name: body.client_name });
+		if (redirectUris.length > 10 || !redirectUris.every((u) => typeof u === "string" && isAllowedRedirectUri(u))) {
+			return oauthError(
+				"invalid_redirect_uri",
+				"redirect_uris must be https, http on loopback, or a private-use scheme",
+			);
+		}
+		const clientName = typeof body.client_name === "string" ? body.client_name.slice(0, 100) : undefined;
+		const clientId = mintClientId(redirectUris, clientName);
+		clients.set(clientId, { redirectUris, name: clientName });
 		return Response.json(
 			{
 				client_id: clientId,
 				redirect_uris: redirectUris,
-				client_name: body.client_name,
+				client_name: clientName,
 				token_endpoint_auth_method: "none",
-				grant_types: ["authorization_code", "refresh_token"],
+				grant_types: ["authorization_code"],
 				response_types: ["code"],
 			},
 			{ status: 201 },
@@ -393,8 +471,15 @@ export async function handleOAuth(
 			);
 		}
 
-		const known = clients.get(clientId);
-		if (known && !known.redirectUris.includes(redirectUri)) {
+		// Fork fix: an unknown or forged client_id is refused, never trusted.
+		const known = resolveClient(clientId);
+		if (!known) {
+			return html(
+				`<h1>Unknown client</h1><p>This <code>client_id</code> was not issued by this server. Reconnect from your MCP client so it registers again.</p>`,
+				400,
+			);
+		}
+		if (!known.redirectUris.includes(redirectUri) || !isAllowedRedirectUri(redirectUri)) {
 			return html(
 				`<h1>Invalid request</h1><p>That <code>redirect_uri</code> is not registered for this client.</p>`,
 				400,
@@ -414,7 +499,7 @@ export async function handleOAuth(
 			Object.entries({ ...carried, ...extra })
 				.map(
 					([k, v]) =>
-						`<input type="hidden" name="${k}" value="${String(v).replace(/"/g, "&quot;")}">`,
+						`<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(String(v))}">`,
 				)
 				.join("");
 
@@ -422,11 +507,12 @@ export async function handleOAuth(
 		if (req.method === "GET") {
 			return html(`
 				<h1>Sign in to Snoonu</h1>
-				<p>An MCP client wants to search, manage your cart, and check out on
-				   your behalf. Sign in with your own Snoonu account — you get your
-				   own private session and cart.</p>
-				<p class="warn"><strong>This grants the ability to place real orders
-				   and spend real money.</strong> Only continue if you started this.</p>
+				<p>An MCP client wants to search products, compare prices and manage
+				   your cart on your behalf. Sign in with your own Snoonu account — you
+				   get your own private session and cart.</p>
+				<p class="warn"><strong>Payment and ordering are disabled on this
+				   server</strong>, but this still grants access to your Snoonu account
+				   (saved addresses, cart). Only continue if you started this.</p>
 
 				<form method="POST">
 					${hidden({ step: "phone" })}
@@ -764,6 +850,12 @@ export async function handleOAuth(
 		}
 		if (pending.redirectUri !== redirectUri) {
 			return oauthError("invalid_grant", "redirect_uri mismatch");
+		}
+		// RFC 6749 §4.1.3: a public client must send its client_id, and it
+		// must match the one the code was issued to.
+		const formClientId = String(form.get("client_id") ?? "");
+		if (formClientId && formClientId !== pending.clientId) {
+			return oauthError("invalid_grant", "client_id mismatch");
 		}
 
 		// PKCE S256

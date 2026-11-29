@@ -34,6 +34,7 @@ import {
 	buildOAuthProtectedResourceMetadata,
 	getOAuthProtectedResourceMetadataUrl,
 } from "@modelcontextprotocol/server";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createSnoonuServer } from "./create-server";
 import { flush } from "./lib/store";
 import { runAsUser } from "./lib/user-context";
@@ -218,12 +219,10 @@ const handler = createMcpHandler(createSnoonuServer);
 
 /** Constant-time-ish comparison to avoid trivially leaking the token by timing. */
 function tokenMatches(provided: string, expected: string): boolean {
-	if (provided.length !== expected.length) return false;
-	let diff = 0;
-	for (let i = 0; i < provided.length; i++) {
-		diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
-	}
-	return diff === 0;
+	// Compare fixed-length digests so neither content nor length leaks via timing.
+	const a = createHash("sha256").update(provided).digest();
+	const b = createHash("sha256").update(expected).digest();
+	return timingSafeEqual(a, b);
 }
 
 function unauthorized(): Response {
@@ -450,7 +449,7 @@ if (!allowedHosts) {
 }
 
 /**
- * Chromium is only needed for login and checkout, so a broken install stays
+ * Chromium is only needed for login and cart sync, so a broken install stays
  * invisible until a user is halfway through OAuth and gets a 502. Probe it once
  * in the background and say so up front instead.
  */
@@ -460,10 +459,10 @@ void (async () => {
 		const { chromium } = await import("playwright");
 		const b = await chromium.launch({ headless: true });
 		await b.close();
-		console.error("  Browser: Chromium OK (login + checkout available)");
+		console.error("  Browser: Chromium OK (login + cart sync available)");
 	} catch (err) {
 		console.error(
-			`\n  WARNING: Chromium is not usable — OAuth sign-in and checkout WILL fail.\n` +
+			`\n  WARNING: Chromium is not usable — OAuth sign-in WILL fail.\n` +
 				`  ${(err as Error).message.split("\n")[0]}\n` +
 				`  Fix with: npx playwright install --with-deps chromium`,
 		);
