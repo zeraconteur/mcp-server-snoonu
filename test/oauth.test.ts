@@ -15,6 +15,9 @@ import { createHash, randomBytes } from "node:crypto";
 import {
 	handleOAuth,
 	issueAuthorizationCode,
+	mintClientId,
+	resolveClient,
+	isAllowedRedirectUri,
 	type OAuthConfig,
 } from "../src/mcp/lib/oauth";
 
@@ -52,6 +55,18 @@ beforeAll(async () => {
 });
 
 afterAll(() => proc?.kill());
+
+const CALLBACK = "http://localhost:9999/callback";
+
+/** Register a client on the running HTTP server and return its id. */
+async function registerRemote(redirect = CALLBACK): Promise<string> {
+	const res = await fetch(`${BASE}/oauth/register`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ redirect_uris: [redirect], client_name: "test" }),
+	});
+	return (await res.json()).client_id;
+}
 
 const pkce = () => {
 	const verifier = randomBytes(32).toString("base64url");
@@ -102,10 +117,11 @@ describe("discovery", () => {
 describe("authorize endpoint", () => {
 	test("GET renders a phone number form", async () => {
 		const { challenge } = pkce();
+		const clientId = await registerRemote();
 		const res = await fetch(
 			`${BASE}/oauth/authorize?${new URLSearchParams({
-				client_id: "c",
-				redirect_uri: "http://localhost:9999/callback",
+				client_id: clientId,
+				redirect_uri: CALLBACK,
 				code_challenge: challenge,
 				code_challenge_method: "S256",
 			})}`,
@@ -123,7 +139,7 @@ describe("authorize endpoint", () => {
 				body: new URLSearchParams({
 					step: "phone",
 					phone: "not-a-number",
-					client_id: "c",
+					client_id: mintClientId([CALLBACK]),
 					redirect_uri: "http://localhost:9999/callback",
 					code_challenge: challenge,
 					code_challenge_method: "S256",
@@ -133,6 +149,7 @@ describe("authorize endpoint", () => {
 		);
 		expect(res).toBeDefined();
 		expect(res!.status).toBe(400);
+		expect(await res!.text()).toContain("Invalid number");
 	});
 
 	test("PKCE is mandatory — plain method is refused", async () => {
@@ -356,5 +373,69 @@ describe("client registration", () => {
 		);
 		expect(res!.status).toBe(400);
 		expect((await res!.json()).error).toBe("invalid_client_metadata");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Fork security fix: client_id / redirect_uri binding
+// ---------------------------------------------------------------------------
+
+describe("client binding (fork fix)", () => {
+	const authorize = (clientId: string, redirect: string) =>
+		handleOAuth(
+			new Request(
+				`${BASE}/oauth/authorize?${new URLSearchParams({
+					client_id: clientId,
+					redirect_uri: redirect,
+					code_challenge: pkce().challenge,
+					code_challenge_method: "S256",
+				})}`,
+			),
+			cfg,
+		);
+
+	test("an unknown client_id is refused instead of trusting any redirect_uri", async () => {
+		const res = await authorize("made-up-client", "https://attacker.example/steal");
+		expect(res!.status).toBe(400);
+		expect(await res!.text()).toContain("Unknown client");
+	});
+
+	test("a forged signed client_id is refused", async () => {
+		const real = mintClientId([CALLBACK]);
+		const forged = real.slice(0, -4) + "AAAA";
+		expect(resolveClient(forged)).toBeNull();
+		const res = await authorize(forged, CALLBACK);
+		expect(res!.status).toBe(400);
+	});
+
+	test("a registered client cannot use a different redirect_uri", async () => {
+		const res = await authorize(mintClientId([CALLBACK]), "https://attacker.example/steal");
+		expect(res!.status).toBe(400);
+		expect(await res!.text()).toContain("not registered");
+	});
+
+	test("a signed client_id survives a cleared registry", async () => {
+		const id = mintClientId([CALLBACK], "persist");
+		expect(resolveClient(id)?.redirectUris).toEqual([CALLBACK]);
+		const res = await authorize(id, CALLBACK);
+		expect(res!.status).toBe(200);
+	});
+
+	test("DCR refuses dangerous redirect URIs", async () => {
+		for (const bad of ["javascript:alert(1)", "http://evil.example/cb", "data:text/html,x"]) {
+			expect(isAllowedRedirectUri(bad)).toBe(false);
+			const res = await handleOAuth(
+				new Request(`${BASE}/oauth/register`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ redirect_uris: [bad] }),
+				}),
+				cfg,
+			);
+			expect(res!.status).toBe(400);
+		}
+		expect(isAllowedRedirectUri("https://claude.ai/api/mcp/auth_callback")).toBe(true);
+		expect(isAllowedRedirectUri("http://127.0.0.1:33418/callback")).toBe(true);
+		expect(isAllowedRedirectUri("cursor://anysphere.cursor-mcp/oauth/callback")).toBe(true);
 	});
 });

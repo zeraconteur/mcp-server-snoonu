@@ -58,7 +58,7 @@ Returns: logged_in status, device_id, whether a delivery location is set, store_
 			title: "Login",
 			description: `Start the OTP login flow for Snoonu. Launches a headless Chromium browser, navigates to snoonu.com, enters the provided phone number, and requests a one-time password (OTP).
 
-After calling this tool, you MUST ask the user for the 6-digit OTP code they received via SMS, then call verify_otp to complete login. Do not call any cart or checkout tools until login is complete.
+After calling this tool, you MUST ask the user for the 6-digit OTP code they received via SMS, then call verify_otp to complete login. Do not call any cart tools until login is complete.
 
 This tool will fail if the user is already logged in — call logout first to switch accounts. Requires a working internet connection and Playwright/Chromium installed.`,
 			inputSchema: z.object({
@@ -149,7 +149,7 @@ On success, the session (cookies, auth token, device ID) is persisted to disk so
 			title: "Logout",
 			description: `Clear the current Snoonu session and log out. Deletes saved cookies, auth token, and device ID from disk. After calling this, the user must log in again with login + verify_otp to use cart or checkout tools.
 
-Use this when the user wants to switch accounts or explicitly log out. Search and browse tools will continue to work without login, but cart and checkout will not.`,
+Use this when the user wants to switch accounts or explicitly log out. Search and browse tools will continue to work without login, but cart tools will not.`,
 			outputSchema: z.object({
 				success: z.literal(true),
 				message: z.string(),

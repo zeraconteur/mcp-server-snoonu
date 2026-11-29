@@ -14,35 +14,43 @@ import {
 	registerSessionTools,
 	registerSearchTools,
 	registerCartTools,
-	registerCheckoutTools,
 	registerBrowseTools,
 	registerLocationTools,
+	registerCompareTools,
 } from "./tools/index";
 import { version } from "../version";
+// Imported for its side effect: blocks checkout/payment URLs process-wide.
+import "../lib/payment-guard";
 
-const INSTRUCTIONS = `Shopping assistant for Snoonu, Qatar's delivery platform.
+const INSTRUCTIONS = `Shopping research assistant for Snoonu, Qatar's delivery platform.
+
+PAYMENT AND ORDERING ARE DISABLED on this server. There is no checkout, payment
+or place-order tool, and checkout/payment URLs are blocked at the network level.
+Never tell the user an order was placed; they buy in the Snoonu app themselves.
 
 Typical flow:
-  1. search_products (or bulk_search for a multi-item grocery list) to find items.
-  2. add_to_cart with the product_id values returned by search.
-  3. get_cart to review, then go_to_checkout.
-  4. get_payment_methods -> select_payment_method -> place_order.
+  1. find_best_value to search, filter on specs (e.g. min 256 GB, max 1 kg) and
+     rank by value for money — unit price (per kg, per litre, per piece) for
+     groceries, spec-per-QAR for electronics.
+  2. compare_products to put 2-20 product ids side by side: specs, price,
+     unit price, discount, stock, and the best pick per criterion.
+  3. search_products / bulk_search / search_in_merchant / get_product_details
+     for plain lookups.
+  4. Optionally add_to_cart / get_cart to keep a shortlist in the user's cart.
 
-Authentication resolves automatically from the saved session; you do not need to
-call init_session first. If a tool reports it needs login, call login with the
-user's phone number and then verify_otp with the code they receive by SMS.
+Specs are parsed from product names and descriptions, not from a structured
+Snoonu field: always say so, and tell the user to check the listing before
+relying on a spec that matters to them.
 
-Search and browse work anonymously. Cart, checkout, and address tools require login.
-
-place_order spends real money. Always confirm the cart contents and total with the
-user before calling it.`;
+Search, browse and compare work anonymously. Cart and address tools require login:
+call login with the user's phone number, then verify_otp with the SMS code.`;
 
 export function createSnoonuServer(): McpServer {
 	const server = new McpServer(
 		{
 			name: "mcp-server-snoonu",
 			version,
-			description: "Search, cart, and checkout on Snoonu (Qatar delivery)",
+			description: "Search, compare specs vs price, and shortlist on Snoonu (Qatar delivery). Payment disabled.",
 		},
 		{
 			instructions: INSTRUCTIONS,
@@ -53,9 +61,9 @@ export function createSnoonuServer(): McpServer {
 	registerSessionTools(server);
 	registerSearchTools(server);
 	registerCartTools(server);
-	registerCheckoutTools(server);
 	registerBrowseTools(server);
 	registerLocationTools(server);
+	registerCompareTools(server);
 
 	return server;
 }

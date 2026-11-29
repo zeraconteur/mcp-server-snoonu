@@ -1,7 +1,7 @@
 {
   "name": "mcp-server-snoonu",
-  "version": "0.3.0",
-  "description": "MCP server for Snoonu (Qatar delivery) — search, cart, checkout, auth",
+  "version": "0.4.0",
+  "description": "MCP server for Snoonu (Qatar delivery) — search, compare specs vs price, cart. Payment disabled (zeraconteur fork).",
   "type": "module",
   "bin": {
     "mcp-server-snoonu": "dist/server.mjs"
