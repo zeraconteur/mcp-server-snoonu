@@ -6,18 +6,31 @@
 > [!IMPORTANT]
 > **Your credentials never leave your machine.** All authentication (OTP login, session cookies) is handled locally via a browser on your device. Session data is stored at `~/.mcp-server-snoonu/session.json` on your filesystem only — no tokens or passwords are ever sent to or stored on any remote server.
 
-A Model Context Protocol (MCP) server for shopping on [Snoonu](https://snoonu.com) — Qatar's delivery platform. Search products, manage your cart, and checkout — all from any MCP-compatible agent.
+A Model Context Protocol (MCP) server for product research on [Snoonu](https://snoonu.com) — Qatar's delivery platform. Search products, **compare specs against prices**, and keep a shortlist in your cart — from any MCP-compatible agent.
 
-## Quick Start
+> [!WARNING]
+> **This is the `zeraconteur` fork. Payment and ordering are disabled.** There is
+> no checkout, payment-method or place-order tool, and checkout/payment/order URLs
+> are blocked at the network level (`src/lib/payment-guard.ts`), with no switch to
+> turn them back on. You buy in the Snoonu app yourself. See [`AUDIT.md`](AUDIT.md)
+> for the security review and every change made.
+>
+> `npx mcp-server-snoonu` installs the **upstream** npm package (0.2.5), which still
+> has payment tools and an unauthenticated HTTP mode. Run this fork from source instead.
+
+## Quick Start (from source)
 
 ```bash
-npx mcp-server-snoonu
+git clone https://github.com/zeraconteur/mcp-server-snoonu.git
+cd mcp-server-snoonu
+bun install
+npx playwright install chromium   # only needed for login / cart sync
 ```
 
 ### Claude Code
 
 ```bash
-claude mcp add snoonu -- npx -y mcp-server-snoonu
+claude mcp add snoonu -- bun run /absolute/path/to/mcp-server-snoonu/src/mcp/server.ts
 ```
 
 ### Claude Desktop
@@ -28,12 +41,15 @@ Add to your `claude_desktop_config.json`:
 {
   "mcpServers": {
     "snoonu": {
-      "command": "npx",
-      "args": ["-y", "mcp-server-snoonu"]
+      "command": "bun",
+      "args": ["run", "/absolute/path/to/mcp-server-snoonu/src/mcp/server.ts"]
     }
   }
 }
 ```
+
+Stay on the local stdio server. Do not expose the HTTP server unless you need
+remote access and have read the HTTP section and `AUDIT.md`.
 
 ## Tools
 
@@ -54,14 +70,38 @@ Add to your `claude_desktop_config.json`:
 | `get_cart`             | View current cart contents                                     |
 | `remove_from_cart`     | Remove items from cart                                         |
 | `clear_cart`           | Empty the entire cart                                          |
-| `go_to_checkout`       | Navigate to checkout                                           |
-| `get_payment_methods`  | List payment methods on the checkout page                      |
-| `select_payment_method`| Choose a payment method by index                               |
-| `place_order`          | **Submits the order and charges real money**                   |
+| `find_best_value`      | **Fork.** Search, filter on specs/budget, rank by value for money |
+| `compare_products`     | **Fork.** Side-by-side specs, price, unit price, value score   |
+
+### Comparing specs against price (fork)
+
+Snoonu has no structured spec fields, so specs are parsed from each listing's
+name and description (`src/lib/compare.ts`, unit-tested in `test/compare.test.ts`):
+total quantity (`6 x 330ml` → 1980 ml), pack count, storage / RAM (`8/256GB`),
+screen size, resolution, refresh rate, battery, wattage, camera MP, warranty.
+
+Ranking, in order of preference:
+
+1. **`priorities` given** (e.g. `["storage_gb", "ram_gb"]`) → `value_score`:
+   each chosen spec relative to the best in the set, divided by relative price.
+   1.0 = best specs at the lowest price.
+2. **Comparable quantities** → price per kg / per litre / per piece. A 5 kg bag
+   at 30 QAR beats a 1 kg bag at 7 QAR.
+3. Otherwise → sticker price. Mixed units (litres vs kilos) are never ranked
+   against each other by unit price.
+
+Out-of-stock listings rank last. A `min_specs` / `max_specs` filter **excludes** a
+listing whose spec cannot be read, rather than letting it through. Every result
+carries a note that specs come from listing text and should be checked.
+
+Example: *"Find the best value phone with at least 256 GB under 1,500 QAR,
+excluding cases"* →
+`find_best_value({ query: "phone", category: "Market", min_specs: { storage_gb: 256 }, max_price: 1500, exclude_terms: ["case", "cover"], priorities: ["storage_gb", "ram_gb", "battery_mah"] })`.
 
 Every tool carries MCP [tool annotations](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
-so clients can gate them. `place_order` is marked `destructiveHint: true`; all
-search/browse/read tools are `readOnlyHint: true`. Tools also declare an
+so clients can gate them. All search/browse/compare tools are
+`readOnlyHint: true`; the only destructive tools left are `logout`,
+`clear_cart` and `remove_from_cart`, which touch local state, never money. Tools also declare an
 `outputSchema` and return `structuredContent`, so clients get typed results
 rather than JSON embedded in a text block.
 
@@ -72,7 +112,7 @@ available as a diagnostic.
 ## Requirements
 
 - Node.js **20+** (or Bun 1.x)
-- Chromium via Playwright for the login and checkout flows: `npx playwright install chromium`
+- Chromium via Playwright for the login and cart-sync flows: `npx playwright install chromium`
 
 ## Protocol support
 
@@ -219,13 +259,15 @@ src/
 │       ├── session.ts     # init_session, login, verify_otp, logout
 │       ├── search.ts      # search_products, bulk_search, search_in_merchant, get_product_details
 │       ├── cart.ts        # add_to_cart, get_cart, remove_from_cart, clear_cart
-│       ├── checkout.ts    # go_to_checkout, get_payment_methods, select_payment_method, place_order
+│       ├── compare.ts     # find_best_value, compare_products (fork)
 │       ├── browse.ts      # browse_categories
 │       └── location.ts    # get_saved_addresses, set_delivery_location
 ├── lib/
 │   ├── api-client.ts      # Direct fetch() client for Snoonu APIs
 │   ├── session-manager.ts # Cookie/token persistence (~/.mcp-server-snoonu/)
-│   └── browser.ts         # Playwright browser for login/checkout flows
+│   ├── compare.ts         # Spec extraction + value-for-money ranking (fork, pure)
+│   ├── payment-guard.ts   # Blocks checkout/payment/order URLs (fork, no off switch)
+│   └── browser.ts         # Playwright browser for login and cart sync
 └── types/
     └── snoonu/            # TypeScript types for Snoonu API responses
 ```

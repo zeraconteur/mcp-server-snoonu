@@ -6,4 +6,4 @@
  * This previously drifted: package.json said 0.2.5 while the server advertised
  * "0.1.0" to every client. Keep this in sync with package.json on release.
  */
-export const version = "0.3.0";
+export const version = "0.4.0";

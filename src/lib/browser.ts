@@ -2,7 +2,8 @@
 
 /**
  * Browser Layer for Snoonu MCP Server
- * Launches a Playwright-managed Chromium instance for login/OTP and checkout.
+ * Launches a Playwright-managed Chromium instance for login/OTP and cart sync.
+ * Checkout and payment are disabled in this fork (see ./payment-guard.ts).
  *
  * Playwright is lazy-loaded so the bundler doesn't try to inline it
  * and the server starts fast for non-browser operations.
@@ -16,6 +17,7 @@ import {
 	type SnoonuSession,
 } from "./session-manager";
 import { PerUser, currentUserId } from "../mcp/lib/user-context";
+import { blockPaymentInBrowser } from "./payment-guard";
 
 let chromiumExtra: any;
 // Shared across all users — launching one Chromium process per user is very
@@ -60,7 +62,7 @@ async function loadPlaywright() {
 		chromiumExtra = chromium;
 	} catch {
 		throw new Error(
-			"Playwright is required for browser features (login, checkout).\n" +
+			"Playwright is required for browser features (login, cart sync).\n" +
 			"Install it with: npx playwright install chromium"
 		);
 	}
@@ -107,6 +109,8 @@ export async function connectBrowser(): Promise<Page> {
 	}
 
 	const ctx = await browser.newContext();
+	// Fork: checkout, payment and order URLs never load in this browser.
+	await blockPaymentInBrowser(ctx);
 
 	// Restore saved session cookies so the browser is already logged in
 	const session = await loadSession();
@@ -414,34 +418,6 @@ export async function syncCartViaBrowser(
 }
 
 /**
- * Navigate to checkout page.
- */
-export async function goToCheckout(): Promise<{
-	success: boolean;
-	url: string;
-	message: string;
-}> {
-	try {
-		const p = await connectBrowser();
-		await p.goto("https://snoonu.com/checkout", {
-			waitUntil: "domcontentloaded",
-		});
-
-		return {
-			success: true,
-			url: "https://snoonu.com/checkout",
-			message: "Navigated to checkout page.",
-		};
-	} catch (error) {
-		return {
-			success: false,
-			url: "",
-			message: `Failed to navigate to checkout: ${error instanceof Error ? error.message : String(error)}`,
-		};
-	}
-}
-
-/**
  * Dismiss the location confirmation modal if present.
  */
 async function dismissLocationModal(p: Page): Promise<boolean> {
@@ -619,227 +595,6 @@ export async function syncLocationToBrowser(
 		// Browser not available — location is still set via API headers
 		return false;
 	}
-}
-
-/**
- * Fill the required delivery-detail fields on the checkout page.
- *
- * This is why place_order failed. The payment radios were never the problem —
- * `input[name="paymentMethod"]` is correct and returns 4 options (saved card,
- * google_pay, debit_card, cash) once the cart is non-empty. What actually keeps
- * `placeOrderBtn` disabled is that `addressName`, `buildingNumber` and
- * `numberOnDoor` are required and empty, and nothing could populate them.
- */
-export async function fillDeliveryDetails(details: {
-	name?: string;
-	buildingNumber?: string;
-	numberOnDoor?: string;
-	driverNote?: string;
-}): Promise<{ success: boolean; filled: string[]; message: string }> {
-	const p = await connectBrowser();
-
-	if (!p.url().includes("/checkout")) {
-		return {
-			success: false,
-			filled: [],
-			message: "Not on checkout page. Call go_to_checkout first.",
-		};
-	}
-
-	const fields: Array<[keyof typeof details, string]> = [
-		["name", '[data-test-id="name"]'],
-		["buildingNumber", '[data-test-id="buildingNumberField"]'],
-		["numberOnDoor", '[data-test-id="numberOnDoorField"]'],
-		["driverNote", '[data-test-id="driverNote"]'],
-	];
-
-	const filled: string[] = [];
-	for (const [key, selector] of fields) {
-		const value = details[key];
-		if (!value) continue;
-		const el = p.locator(selector).first();
-		if (!(await el.isVisible({ timeout: 3000 }).catch(() => false))) continue;
-		// Controlled React inputs: type per character so component state updates.
-		await el.focus();
-		await el.fill("");
-		await el.pressSequentially(value, { delay: 40 });
-		filled.push(key);
-	}
-
-	await p.waitForTimeout(1200);
-
-	const enabled = await p
-		.locator('[data-test-id="placeOrderBtn"]')
-		.first()
-		.isEnabled()
-		.catch(() => false);
-
-	return {
-		success: true,
-		filled,
-		message: enabled
-			? "Delivery details saved. Place order is now enabled."
-			: "Delivery details saved, but Place order is still disabled — a payment method may still need selecting.",
-	};
-}
-
-/**
- * Scrape payment methods from the checkout page.
- * Reads the radiogroup[name="paymentMethod"] inputs.
- */
-export async function getPaymentMethods(): Promise<{
-	success: boolean;
-	methods: Array<{ index: number; value: string; label: string; selected: boolean }>;
-	message: string;
-}> {
-	try {
-		const p = await connectBrowser();
-
-		if (!p.url().includes("/checkout")) {
-			return { success: false, methods: [], message: "Not on checkout page. Call go_to_checkout first." };
-		}
-
-		const methods = await p.evaluate(() => {
-			const radios = document.querySelectorAll<HTMLInputElement>('input[name="paymentMethod"]');
-			return Array.from(radios).map((radio, i) => {
-				const label = radio.closest("label");
-				const texts = label
-					? Array.from(label.querySelectorAll("p"))
-						.map((p) => p.textContent?.trim())
-						.filter(Boolean)
-						.join(" — ")
-					: radio.value;
-				return {
-					index: i,
-					value: radio.value,
-					label: texts || radio.value,
-					selected: radio.checked,
-				};
-			});
-		});
-
-		if (methods.length === 0) {
-			// Reporting "found 0 methods" as a success is how this stayed
-			// invisible: the payment section only renders once the cart has
-			// items, so an empty cart looked like a working call returning
-			// nothing.
-			return {
-				success: false,
-				methods: [],
-				message:
-					"No payment methods on the page. The payment section only renders when the cart has items — check get_cart, and make sure go_to_checkout actually loaded the checkout page.",
-			};
-		}
-
-		return { success: true, methods, message: `Found ${methods.length} payment methods.` };
-	} catch (error) {
-		return {
-			success: false,
-			methods: [],
-			message: `Failed to get payment methods: ${error instanceof Error ? error.message : String(error)}`,
-		};
-	}
-}
-
-/**
- * Select a payment method by its index in the radiogroup.
- */
-export async function selectPaymentMethod(index: number): Promise<{
-	success: boolean;
-	message: string;
-}> {
-	try {
-		const p = await connectBrowser();
-
-		if (!p.url().includes("/checkout")) {
-			return { success: false, message: "Not on checkout page. Call go_to_checkout first." };
-		}
-
-		const result = await p.evaluate((idx) => {
-			const radios = document.querySelectorAll<HTMLInputElement>('input[name="paymentMethod"]');
-			if (idx < 0 || idx >= radios.length) {
-				return { ok: false, msg: `Index ${idx} out of range (0-${radios.length - 1})` };
-			}
-			const label = radios[idx]!.closest("label");
-			if (label) {
-				label.click();
-			} else {
-				radios[idx]!.click();
-			}
-			return { ok: true, msg: `Selected: ${radios[idx]!.value}` };
-		}, index);
-
-		if (!result.ok) return { success: false, message: result.msg };
-		return { success: true, message: result.msg };
-	} catch (error) {
-		return {
-			success: false,
-			message: `Failed to select payment method: ${error instanceof Error ? error.message : String(error)}`,
-		};
-	}
-}
-
-/**
- * Click the "Place order" button on the checkout page.
- * Uses data-test-id="placeOrderBtn" selector from the actual Snoonu DOM.
- */
-export async function clickPlaceOrder(): Promise<{
-	success: boolean;
-	message: string;
-	url: string;
-}> {
-	const p = await connectBrowser();
-
-	if (!p.url().includes("/checkout")) {
-		return { success: false, message: "Not on checkout page. Call go_to_checkout first.", url: p.url() };
-	}
-
-	const placeBtn = p.locator('[data-test-id="placeOrderBtn"]');
-	const isVisible = await placeBtn.isVisible({ timeout: 3000 }).catch(() => false);
-	if (!isVisible) {
-		return { success: false, message: "Place order button not found on the page.", url: p.url() };
-	}
-
-	const isDisabled = await placeBtn.isDisabled().catch(() => true);
-	if (isDisabled) {
-		return {
-			success: false,
-			message: "Place order button is disabled. Ensure a payment method is selected and address details are filled in.",
-			url: p.url(),
-		};
-	}
-
-	await placeBtn.click();
-
-	// Wait for navigation away from checkout (order confirmation or error)
-	try {
-		await p.waitForURL((url) => !url.toString().includes("/checkout"), { timeout: 30000 });
-	} catch {
-		// May stay on same page with error
-	}
-
-	await p.waitForTimeout(2000);
-	const finalUrl = p.url();
-
-	if (finalUrl.includes("/order") || finalUrl.includes("/tracking")) {
-		return { success: true, message: "Order placed successfully!", url: finalUrl };
-	}
-
-	// Previously this compared against the literal "https://snoonu.com/checkout".
-	// Any locale prefix or query string (e.g. /en/checkout, /checkout?step=2)
-	// made that comparison false, so a checkout page that never navigated was
-	// reported as a successful order. Check whether we are still on ANY
-	// checkout URL instead.
-	if (!finalUrl.includes("/checkout")) {
-		return { success: true, message: "Order submitted.", url: finalUrl };
-	}
-
-	return {
-		success: false,
-		message:
-			"Order was not placed — the page stayed on checkout. Check that a payment method is selected and the address is complete.",
-		url: finalUrl,
-	};
 }
 
 /**

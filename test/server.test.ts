@@ -58,7 +58,7 @@ describe("protocol", () => {
 
 	test("every tool has a title, annotations, and an output schema", async () => {
 		const { tools } = await client.listTools();
-		expect(tools.length).toBeGreaterThanOrEqual(19);
+		expect(tools.length).toBeGreaterThanOrEqual(16);
 		for (const t of tools) {
 			expect(t.title, `${t.name} missing title`).toBeTruthy();
 			expect(t.annotations, `${t.name} missing annotations`).toBeTruthy();
@@ -66,11 +66,35 @@ describe("protocol", () => {
 		}
 	});
 
-	test("place_order is annotated destructive", async () => {
+	test("no checkout, payment or ordering tool is exposed (fork)", async () => {
 		const { tools } = await client.listTools();
-		const placeOrder = tools.find((t) => t.name === "place_order");
-		expect(placeOrder?.annotations?.destructiveHint).toBe(true);
-		expect(placeOrder?.annotations?.readOnlyHint).toBe(false);
+		const names = tools.map((t) => t.name);
+		for (const banned of [
+			"go_to_checkout",
+			"get_payment_methods",
+			"select_payment_method",
+			"set_delivery_details",
+			"place_order",
+		]) {
+			expect(names, banned).not.toContain(banned);
+		}
+		expect(names.some((n) => /checkout|payment|order/i.test(n))).toBe(false);
+		// The only destructive tools left touch local state, never money.
+		const destructive = tools.filter((t) => t.annotations?.destructiveHint).map((t) => t.name);
+		for (const n of destructive) expect(["logout", "clear_cart", "remove_from_cart"]).toContain(n);
+	});
+
+	test("comparison tools are exposed and read-only", async () => {
+		const { tools } = await client.listTools();
+		for (const name of ["find_best_value", "compare_products"]) {
+			const tool = tools.find((t) => t.name === name);
+			expect(tool, name).toBeTruthy();
+			expect(tool?.annotations?.readOnlyHint, name).toBe(true);
+		}
+	});
+
+	test("instructions say payment is disabled", () => {
+		expect(client.getInstructions()).toContain("PAYMENT AND ORDERING ARE DISABLED");
 	});
 
 	test("read-only tools are annotated read-only", async () => {
@@ -124,12 +148,20 @@ describe("error signalling", () => {
 		expect(res.isError).toBe(true);
 	});
 
-	test("checkout without auth sets isError", async () => {
+	test("calling a removed checkout tool fails", async () => {
+		const res: any = await client
+			.callTool({ name: "place_order", arguments: {} })
+			.catch((e: unknown) => ({ isError: true, thrown: e }));
+		expect(res.isError).toBe(true);
+	});
+
+	test("compare_products with unknown ids sets isError", async () => {
 		const res: any = await client.callTool({
-			name: "go_to_checkout",
-			arguments: {},
+			name: "compare_products",
+			arguments: { products: [{ product_id: "nope-1" }, { product_id: "nope-2" }] },
 		});
 		expect(res.isError).toBe(true);
+		expect(body(res).missing).toEqual(["nope-1", "nope-2"]);
 	});
 });
 

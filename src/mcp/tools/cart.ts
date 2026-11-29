@@ -65,7 +65,7 @@ export function registerCartTools(server: McpServer) {
 			title: "Add to Cart",
 			description: `Add one or more products to the Snoonu shopping cart. Accepts an array of {product_id, quantity} objects — use the product_id values from search_products, bulk_search, or search_in_merchant results.
 
-Requires login. Syncs the cart both server-side (via the multicart API) and to the browser's localStorage so the Snoonu checkout page reflects changes immediately.
+Requires login. Syncs the cart both server-side (via the multicart API) and to the browser's localStorage so the Snoonu app and website reflect changes immediately.
 
 Returns a summary with items added, cart total, and item count. Use get_cart for the full item listing with per-item details. All items must be from merchants available at the current delivery location.`,
 			inputSchema: z.object({
@@ -166,7 +166,7 @@ Returns a summary with items added, cart total, and item count. Use get_cart for
 			title: "View Cart",
 			description: `Retrieve the current shopping cart contents. Returns each item's product_id, name, quantity, unit price, and line total, plus the cart subtotal and total item count.
 
-Does not require login, but returns an empty cart if the user is not authenticated. Use this to show the user what's in their cart before proceeding to go_to_checkout.`,
+Does not require login, but returns an empty cart if the user is not authenticated. Use this to show the user what's in their cart Checkout and payment are disabled on this server: the user completes any purchase themselves in the Snoonu app.`,
 			outputSchema: getCartOutput,
 			annotations: {
 				readOnlyHint: true,
